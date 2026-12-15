@@ -1,5 +1,7 @@
 """Stage-1 inference: EfficientNet ensemble (architecture, input size and checkpoints come from ensemble_config.json).
 
+Stage 2 (five-level DR grading, src/stage2.py) runs from predict() when Stage 1 detects DR.
+
 The preprocessing, TTA, ensembling and thresholds mirror the notebook exactly
 (cells 6, 7, 9, 10 and 11), so the service gives the same numbers as Kaggle.
 """
@@ -14,6 +16,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import cv2
 import numpy as np
@@ -22,6 +25,9 @@ import torch
 from pytorch_grad_cam import GradCAM
 from pytorch_grad_cam.utils.image import show_cam_on_image
 from pytorch_grad_cam.utils.model_targets import ClassifierOutputTarget
+
+if TYPE_CHECKING:
+    from stage2 import Stage2Model
 
 logger = logging.getLogger("core.analysis")
 
@@ -129,6 +135,7 @@ class Stage1Model:
     checkpoint: str = DEFAULT_CHECKPOINT
     error: str | None = None
     loaded_at: float | None = None
+    stage2: Stage2Model | None = None
     _cam: GradCAM | None = None
     _lock: threading.Lock = field(default_factory=threading.Lock)
 
@@ -137,9 +144,15 @@ class Stage1Model:
         return bool(self.models) and self.error is None
 
     @property
-    def version(self) -> str:
+    def stage1_version(self) -> str:
         short = self.arch.removeprefix("efficientnet_")
         return f"effnet-{short}-stage1-ens{len(self.models) or len(self.seeds)}"
+
+    @property
+    def version(self) -> str:
+        if self.stage2 is not None and self.stage2.loaded:
+            return f"{self.stage1_version}+{self.stage2.version}"
+        return self.stage1_version
 
     def _checkpoint_path(self, seed: int) -> Path | None:
         """The name from the config, plus the legacy name the Kaggle B3 v5 run exports."""
@@ -152,6 +165,11 @@ class Stage1Model:
         return None
 
     def load(self) -> None:
+        self._load_stage1()
+        if self.stage2 is not None:
+            self.stage2.load()
+
+    def _load_stage1(self) -> None:
         try:
             config_path = self.model_dir / "ensemble_config.json"
             if not config_path.exists():
@@ -209,7 +227,8 @@ class Stage1Model:
         if not self.loaded:
             raise ModelNotLoadedError(self.error or "Model is not loaded")
         started = time.perf_counter()
-        rgb = prepare_rgb(decode_image(data), crop=True, size=self.img_size)
+        raw = decode_image(data)
+        rgb = prepare_rgb(raw, crop=True, size=self.img_size)
         x = to_tensor(rgb).to(self.device)
 
         with self._lock:  # Grad-CAM hooks are not thread-safe
@@ -225,8 +244,16 @@ class Stage1Model:
             status = "SUSPECTED"
             shown = [CLASSES[i] for i in np.argsort(-probs)[:top_k] if probs[i] >= min_prob]
 
+        # Stage 2 grades severity only for images Stage 1 flags as DR (FR3.4).
+        stage2, stage2_error = None, None
+        if has_dr and self.stage2 is not None:
+            if self.stage2.loaded:
+                stage2 = self.stage2.predict_rgb(raw, grad_cam=grad_cam)
+            else:
+                stage2_error = self.stage2.error or "Stage 2 model is not loaded"
+
         p_dr = float(probs[DR_INDEX])
-        return {
+        result = {
             "model_version": self.version,
             "stage1": {
                 "has_dr": has_dr,
@@ -250,12 +277,16 @@ class Stage1Model:
                 ],
                 "trigger_stage2": has_dr,
             },
-            # Stage 2 (five-level DR grading) is a separate model that is not in /core yet.
-            "stage2": None,
+            # Five-level DR grade: {level 0-4, label, confidence, probabilities, ...}, or null when
+            # Stage 1 found no DR or Stage 2 is unavailable (then stage2_error says why).
+            "stage2": stage2,
             "grad_cam_class": CLASSES[cam_idx],
             "grad_cam_png_base64": cam_png,
             "processing_ms": int((time.perf_counter() - started) * 1000),
         }
+        if stage2_error:
+            result["stage2_error"] = stage2_error
+        return result
 
     def info(self) -> dict:
         return {
@@ -268,18 +299,26 @@ class Stage1Model:
             "preprocessing": f"crop black borders, resize {self.img_size}, CLAHE (LAB L-channel), ImageNet normalize",
             "tta": ["original", "hflip", "vflip", "hvflip"],
             "classes": [{"code": c, "name": CLASS_NAMES[c], "threshold": self.thresholds.get(c)} for c in CLASSES],
-            "stage2": None,
+            "stage2": self.stage2.info() if self.stage2 is not None else None,
             "device": str(self.device),
             "loaded_at": self.loaded_at,
         }
 
 
+def _resolve(value: str | None, default: Path) -> Path:
+    """Relative paths resolve against the repo root, not the CWD."""
+    path = Path(value) if value else default
+    if not path.is_absolute():
+        path = Path(__file__).resolve().parent.parent / path
+    return path.resolve()
+
+
 def from_env() -> Stage1Model:
-    here = Path(__file__).resolve().parent
-    model_dir = Path(os.getenv("MODEL_DIR") or here / "weights")
-    if not model_dir.is_absolute():
-        model_dir = here.parent / model_dir
-    model_dir = model_dir.resolve()
+    from stage2 import Stage2Model
+
+    weights = Path(__file__).resolve().parent / "weights"
+    model_dir = _resolve(os.getenv("MODEL_DIR"), weights / "stage1")
+    stage2_path = _resolve(os.getenv("STAGE2_MODEL_PATH"), weights / "stage2" / "densenet121_dr_final.pth")
     device = pick_device(os.getenv("DEVICE", "auto"))
     torch.set_grad_enabled(True)  # Grad-CAM needs autograd; inference uses no_grad explicitly
-    return Stage1Model(model_dir=model_dir, device=device)
+    return Stage1Model(model_dir=model_dir, device=device, stage2=Stage2Model(checkpoint_path=stage2_path, device=device))

@@ -52,6 +52,9 @@ def root():
 @app.get("/health", dependencies=[Depends(require_key)])
 def health():
     body = {"status": "ok" if model.loaded else "model_not_loaded", "model_version": model.version, "device": str(model.device)}
+    if model.stage2 is not None:
+        # Stage 2 being down does not fail /health: Stage 1 still answers, with stage2 = null.
+        body["stage2"] = {"loaded": model.stage2.loaded, "error": model.stage2.error}
     if not model.loaded:
         body["error"] = model.error
         return JSONResponse(status_code=503, content=body)
@@ -97,6 +100,10 @@ def save_grad_cam(result: dict, filename: str | None) -> None:
         name = f"{time.strftime('%Y%m%d-%H%M%S')}_{stem}_{result.get('grad_cam_class', 'X')}_{uuid.uuid4().hex[:6]}"
         (out / f"{name}.png").write_bytes(base64.b64decode(result["grad_cam_png_base64"]))
         meta = {k: v for k, v in result.items() if k != "grad_cam_png_base64"}
+        stage2 = result.get("stage2") or {}
+        if stage2.get("grad_cam_png_base64"):
+            (out / f"{name}_stage2_L{stage2['level']}.png").write_bytes(base64.b64decode(stage2["grad_cam_png_base64"]))
+            meta["stage2"] = {k: v for k, v in stage2.items() if k != "grad_cam_png_base64"}
         (out / f"{name}.json").write_text(json.dumps(meta, indent=2))
         logger.info("Saved Grad-CAM to %s", out / f"{name}.png")
     except Exception as exc:
