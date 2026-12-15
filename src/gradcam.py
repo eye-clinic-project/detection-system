@@ -2,6 +2,7 @@
 
 Usage:
   .venv/bin/python src/gradcam.py photo.jpg             # calls /predict, saves the overlay + JSON
+  .venv/bin/python src/gradcam.py photo.jpg stage1      # mode: full (default) | stage1 | stage2
   .venv/bin/python src/gradcam.py response.json     # decodes a response you already saved
   pbpaste | .venv/bin/python src/gradcam.py -          # decodes a response from stdin
 
@@ -26,9 +27,9 @@ ROOT = Path(__file__).resolve().parent.parent
 OUT_DIR = ROOT / "image"
 
 
-def predict(image: Path) -> dict:
+def predict(image: Path, mode: str = "full") -> dict:
     load_dotenv(ROOT / ".env")
-    url = os.getenv("CORE_URL", "http://localhost:8000") + "/predict"
+    url = os.getenv("CORE_URL", "http://localhost:8000") + f"/predict?mode={mode}"
     boundary = uuid.uuid4().hex
     ctype = mimetypes.guess_type(image.name)[0] or "image/jpeg"
     body = (
@@ -43,27 +44,30 @@ def predict(image: Path) -> dict:
 
 
 def main() -> None:
-    if len(sys.argv) != 2:
+    if len(sys.argv) not in (2, 3) or (len(sys.argv) == 3 and sys.argv[2] not in ("full", "stage1", "stage2")):
         sys.exit(__doc__)
     arg = sys.argv[1]
+    mode = sys.argv[2] if len(sys.argv) == 3 else "full"
     if arg == "-":
         response, stem = json.load(sys.stdin), "response"
     elif arg.lower().endswith(".json"):
         response, stem = json.loads(Path(arg).read_text()), Path(arg).stem
     else:
-        response, stem = predict(Path(arg)), Path(arg).stem
+        response, stem = predict(Path(arg), mode), Path(arg).stem
 
     b64 = response.get("grad_cam_png_base64")
-    if not b64:
-        sys.exit("No grad_cam_png_base64 in the response (was it called with ?grad_cam=false?)")
+    stage2 = response.get("stage2") or {}
+    if not b64 and not stage2.get("grad_cam_png_base64"):
+        sys.exit("No Grad-CAM in the response (was it called with ?grad_cam=false?)")
 
     OUT_DIR.mkdir(exist_ok=True)
-    name = f"{stem}_gradcam_{response.get('grad_cam_class', 'X')}_{time.strftime('%Y%m%d-%H%M%S')}"
-    png = OUT_DIR / f"{name}.png"
-    png.write_bytes(base64.b64decode(b64))
+    tag = response.get("grad_cam_class") or response.get("mode", "X")
+    name = f"{stem}_gradcam_{tag}_{time.strftime('%Y%m%d-%H%M%S')}"
     meta = {k: v for k, v in response.items() if k != "grad_cam_png_base64"}
-    print(f"saved {png.relative_to(ROOT)}")
-    stage2 = response.get("stage2") or {}
+    if b64:
+        png = OUT_DIR / f"{name}.png"
+        png.write_bytes(base64.b64decode(b64))
+        print(f"saved {png.relative_to(ROOT)}")
     if b64_2 := stage2.get("grad_cam_png_base64"):
         png2 = OUT_DIR / f"{name}_stage2_L{stage2.get('level')}.png"
         png2.write_bytes(base64.b64decode(b64_2))
@@ -71,8 +75,9 @@ def main() -> None:
         print(f"saved {png2.relative_to(ROOT)}")
     (OUT_DIR / f"{name}.json").write_text(json.dumps(meta, indent=2))
 
-    s = meta.get("stage1", {})
-    print(f"class={meta.get('grad_cam_class')} status={s.get('status')} detected={s.get('detected')} dr_probability={s.get('dr_probability')}")
+    s = meta.get("stage1") or {}
+    if s:
+        print(f"class={meta.get('grad_cam_class')} status={s.get('status')} detected={s.get('detected')} dr_probability={s.get('dr_probability')}")
     if stage2:
         print(f"stage2 level={stage2.get('level')} ({stage2.get('label')}) confidence={stage2.get('confidence')}")
     elif err := response.get("stage2_error"):

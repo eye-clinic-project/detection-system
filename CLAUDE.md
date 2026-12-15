@@ -17,7 +17,7 @@ cp .env.example .env   # AI_SERVICE_API_KEY must match AI_SERVICE_API_KEY in ser
 
 # Call /predict on an image and save the Grad-CAM PNG + JSON to ./image
 # (also saves the Stage-2 overlay when there is one)
-.venv/bin/python src/gradcam.py photo.jpg
+.venv/bin/python src/gradcam.py photo.jpg            # optional 2nd arg: full | stage1 | stage2
 ```
 
 There is no test suite, linter config, or build step. Verify changes by running the server and hitting `/health` and `/predict` (send `x-api-key` if `AI_SERVICE_API_KEY` is set).
@@ -30,6 +30,7 @@ There is no test suite, linter config, or build step. Verify changes by running 
   - `predict()`: decode → crop black borders → resize to `img_size` → CLAHE on LAB L channel → ImageNet normalize → 4-way flip TTA per model → mean of sigmoids across TTA and seeds → per-class thresholds. Grad-CAM uses only the first model, targets `D` if detected, else the argmax class. Inference and Grad-CAM run under a lock because Grad-CAM hooks aren't thread-safe.
   - `status` is `DETECTED` when any class passes its threshold, otherwise `SUSPECTED` with the top-3 classes ≥ 0.15.
 - `src/stage2.py` — `Stage2Model`: torchvision DenseNet121 with a `Dropout(0.4)+Linear(1024,5)` head, loaded from `STAGE2_MODEL_PATH` (default `src/weights/stage2/densenet121_dr_final.pth`, a dict with `state_dict`, `img_size`, `class_names`). Runs only when `stage1.has_dr`. Preprocessing per the project documentation: crop+pad, resize 384, Ben Graham blur (`addWeighted(4,-4,128)`, sigma `BLUR_SIGMA`), circular mask (`MASK_SCALE`), ImageNet normalize, 4-way flip TTA, softmax. `stage2` in `/predict` is `{model_version, level 0-4, label, confidence, probabilities, referable, grad_cam_png_base64, processing_ms}` or `null`; when DR is found but Stage 2 failed to load, `stage2_error` explains why. A Stage 2 load failure never fails `/health` (it's reported under `stage2`).
+- `/predict?mode=` lets the doctor choose what runs (`MODES` in `analysis.py`): `full` (default, the pipeline above), `stage1` (Stage 1 only, `stage2` always null) or `stage2` (DR grade only via `_predict_stage2_only`: `stage1`, `grad_cam_class` and `grad_cam_png_base64` are null, the overlay is in `stage2.grad_cam_png_base64`, and it returns 503 if Stage 2 isn't loaded). Every response has `mode`, and `model_version` names only the models that ran.
 - Classes are fixed and ordered: `N D G C A H M O` (`CLASSES`); checkpoint heads must have 8 outputs in that order.
 
 ## Things to keep in mind

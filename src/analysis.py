@@ -49,6 +49,10 @@ MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
 STD = np.array([0.229, 0.224, 0.225], dtype=np.float32)
 MIN_SIDE = 64  # smaller images cannot be a usable fundus photo
 
+# What /predict runs: "full" = Stage 1, then Stage 2 when DR is found; "stage1" = Stage 1 only;
+# "stage2" = Stage 2 only (the doctor already knows it is DR and wants the grade).
+MODES = ("full", "stage1", "stage2")
+
 DEFAULT_ARCH = "efficientnet_b3"
 DEFAULT_CHECKPOINT = "b3_seed{seed}.pth"
 
@@ -222,8 +226,14 @@ class Stage1Model:
             raise RuntimeError("Could not encode the Grad-CAM image")
         return base64.b64encode(png.tobytes()).decode("ascii")
 
-    def predict(self, data: bytes, *, grad_cam: bool = True, top_k: int = 3, min_prob: float = 0.15) -> dict:
-        """Notebook cell 11 (analyze_rgb), shaped for the NestJS AiService contract."""
+    def predict(
+        self, data: bytes, *, mode: str = "full", grad_cam: bool = True, top_k: int = 3, min_prob: float = 0.15
+    ) -> dict:
+        """Notebook cell 11 (analyze_rgb), shaped for the NestJS AiService contract. See MODES for `mode`."""
+        if mode not in MODES:
+            raise ValueError(f"mode must be one of {', '.join(MODES)}")
+        if mode == "stage2":
+            return self._predict_stage2_only(data, grad_cam=grad_cam)
         if not self.loaded:
             raise ModelNotLoadedError(self.error or "Model is not loaded")
         started = time.perf_counter()
@@ -246,7 +256,7 @@ class Stage1Model:
 
         # Stage 2 grades severity only for images Stage 1 flags as DR (FR3.4).
         stage2, stage2_error = None, None
-        if has_dr and self.stage2 is not None:
+        if mode == "full" and has_dr and self.stage2 is not None:
             if self.stage2.loaded:
                 stage2 = self.stage2.predict_rgb(raw, grad_cam=grad_cam)
             else:
@@ -254,7 +264,8 @@ class Stage1Model:
 
         p_dr = float(probs[DR_INDEX])
         result = {
-            "model_version": self.version,
+            "mode": mode,
+            "model_version": self.version if mode == "full" else self.stage1_version,
             "stage1": {
                 "has_dr": has_dr,
                 # confidence in the yes/no decision itself
@@ -278,7 +289,7 @@ class Stage1Model:
                 "trigger_stage2": has_dr,
             },
             # Five-level DR grade: {level 0-4, label, confidence, probabilities, ...}, or null when
-            # Stage 1 found no DR or Stage 2 is unavailable (then stage2_error says why).
+            # Stage 1 found no DR, mode is "stage1", or Stage 2 is unavailable (then stage2_error says why).
             "stage2": stage2,
             "grad_cam_class": CLASSES[cam_idx],
             "grad_cam_png_base64": cam_png,
@@ -288,9 +299,27 @@ class Stage1Model:
             result["stage2_error"] = stage2_error
         return result
 
+    def _predict_stage2_only(self, data: bytes, *, grad_cam: bool) -> dict:
+        """mode="stage2": grade DR directly, without Stage 1. Same response shape, stage1 = null."""
+        if self.stage2 is None or not self.stage2.loaded:
+            raise ModelNotLoadedError((self.stage2 and self.stage2.error) or "Stage 2 model is not loaded")
+        started = time.perf_counter()
+        stage2 = self.stage2.predict_rgb(decode_image(data), grad_cam=grad_cam)
+        return {
+            "mode": "stage2",
+            "model_version": self.stage2.version,
+            "stage1": None,
+            "stage2": stage2,
+            # The Stage-2 overlay is in stage2.grad_cam_png_base64.
+            "grad_cam_class": None,
+            "grad_cam_png_base64": None,
+            "processing_ms": int((time.perf_counter() - started) * 1000),
+        }
+
     def info(self) -> dict:
         return {
             "model_version": self.version,
+            "modes": list(MODES),
             "loaded": self.loaded,
             "error": self.error,
             "architecture": f"{self.arch} (timm), multi-label, 8 classes",
